@@ -5,6 +5,18 @@ Deploy = drag the zip contents (index.html, sw.js, manifest.webmanifest, icon-19
 icon-512.png, qrcode.js, jsqr.js) onto Netlify. SQL migrations are NOT run by a deploy.
 Supabase migrations run: v0.10, v0.12, v0.14 (all done). v0.14.3 needs no SQL.
 
+- v0.14.5 (2026-12-10) — FIX: a person/photo could leak from one job into the next one opened.
+  Found 12-10: a Centauri HS Winter coach appeared as "added" on Salida HS Winter. Cause: sync
+  routines read the open job from S across network awaits; switching jobs while a photo was
+  still downloading stamped that photo with the NEW job, "Cloud Sync now" then re-filed the
+  capture under the new job in the cloud (md_captures upserts on id), and the orphan repair
+  created the person there. Now every sync routine takes a job guard and stops the moment
+  the open job changes; pushes and the repair only touch records that belong to the open
+  job; a capture another job on the device already holds is never re-homed; the tick waits
+  while a job is loading. Interrupted work resumes next time that job is open. NO SQL.
+  Likely also the real origin of the 09-03 Avery Duran / Antonito row. Cloud data for the
+  12-10 case was repaired by hand (capture back to Centauri, Salida row tombstoned).
+  tests/test_v0145.js (16 checks; 10 fail on v0.14.4). NOT YET DEPLOYED.
 - v0.14.4 (2026-11-17) — Add a field to a job while on site. "＋ Add a field to this job" on
   every person's page (and in Sync & Export): name it (Jersey #, Position, …), the box drops
   into the open form without losing anything typed, and it is on every person in the job.
@@ -12,7 +24,7 @@ Supabase migrations run: v0.10, v0.12, v0.14 (all done). v0.14.3 needs no SQL.
   cloud lacks (after the pull, so a rename elsewhere isn't overwritten); QR sync, shoot
   share and backup-ZIP merge carry it too. Person ids and the job key are untouched. Add
   only — no rename/remove of a field yet. NO SQL (md_shoots.columns already exists).
-  tests/test_v0144.js (35 checks). NOT YET DEPLOYED — branch claude/add-field-on-site.
+  tests/test_v0144.js (35 checks).
 - v0.14.3 (2026-10-22) — "No longer there" names struck through + dimmed (roster, search,
   Excused, Who's missing, watchlist, person header; live toggle; a photo clears it; Absent
   unchanged). Name edits can't be lost: leaving a person's page (Back, phone back, camera,

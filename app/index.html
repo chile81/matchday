@@ -145,7 +145,7 @@ a{color:var(--accent2);}
    MatchDay v0.1 — offline roster check-in & reference capture
    Vibrant Valley Photography
    ============================================================ */
-const VERSION = '0.14.4';
+const VERSION = '0.14.5';
 
 /* ---------- tiny helpers ---------- */
 const $ = sel => document.querySelector(sel);
@@ -483,7 +483,28 @@ async function setStatus(subjectId, state, ts, by) {
 function freeURLs() { S.urls.forEach(u => URL.revokeObjectURL(u)); S.urls = []; }
 function url(blob) { const u = URL.createObjectURL(blob); S.urls.push(u); return u; }
 
+/* ---------- v0.14.5: a sync belongs to the job it started on ----------
+   Every sync routine reads the open job from S (S.shoot, S.subjects, S.caps) and awaits the
+   network between reads. Opening another job in one of those gaps swapped S underneath it:
+   a photo that finished downloading for job A was written with job B's id, Cloud Sync then
+   re-filed that capture under B in the cloud (md_captures upserts on id alone), and the
+   orphan repair created its person on B's roster. That is how a coach photographed at one
+   school turned up as "added" at the next school (2026-12-10).
+   Rule now: a routine takes a guard when it starts and calls it after every await; if the
+   open job is no longer the one it started on, it stops there and writes nothing more.
+   The interrupted work is simply picked up the next time that job is open. */
+class JobChanged extends Error { constructor() { super('switched jobs — sync for the previous job stopped'); } }
+function jobGuard() {
+  const sh = S.shoot;
+  return () => { if (S.shoot !== sh || S.switching) throw new JobChanged(); };
+}
+const ownCap = c => !!c && !!S.shoot && c.shootId === S.shoot.id;   // a capture record that belongs to the open job
+const ownSub = s => !!s && !!S.shoot && s.shootId === S.shoot.id;
 async function loadShoot(id) {
+  S.switching = (S.switching || 0) + 1;   // S.shoot is new before its people are loaded — nobody may sync in between
+  try { return await loadShootInner(id); } finally { S.switching--; }
+}
+async function loadShootInner(id) {
   S.shoot = await dbGet('shoots', id);
   if (!S.shoot) return false;
   // opening a different shoot starts clean — a leftover search or filter from the last
@@ -794,7 +815,7 @@ async function renderCloudShoots(localShoots) {
       const pull = await cloudPull(m => toast(m));
       toast(`Downloaded: ${pull.addSub} people${pull.got ? `, ${pull.got} photos` : ''} ✓`, true);
       nav('/shoot/' + shoot.id);
-    } catch (e) { console.error(e); toast('Download failed: ' + e.message); }
+    } catch (e) { if (e instanceof JobChanged) return; console.error(e); toast('Download failed: ' + e.message); }
   });
 }
 
@@ -2786,6 +2807,7 @@ function myRegister(s) {
 async function cloudPushOneSubject(s) {
   // only a confirmed write clears the queue flag — otherwise the background tick retries
   if (!cloudReady() || !navigator.onLine || !S.shoot || !S.shoot.syncKey) return false;
+  if (!ownSub(s)) return false;   // v0.14.5: a person from another job is never sent under this job's key
   try {
     await pushSubjectRows([subRow(s, S.shoot.syncKey)]);
     if (s.dirty) { delete s.dirty; await dbPut('subjects', s); }
@@ -2818,23 +2840,25 @@ async function flushSubjectDeletes() {
   await setMeta('cloudSubjDeletes', rest);
 }
 async function cloudPushShootMeta() {
-  const key = S.shoot.syncKey;
-  await flushSubjectDeletes();
-  await cloudPushShootRow(S.shoot);
-  if (S.shoot.metaDirty || S.shoot.colsDirty) { S.shoot.metaDirty = false; S.shoot.colsDirty = false; await dbPut('shoots', S.shoot); } // rename/archive/new field is now the cloud's copy too
-  const subs = S.subjects.map(s => subRow(s, key));
-  for (let i = 0; i < subs.length; i += 200) await pushSubjectRows(subs.slice(i, i + 200));
-  for (const s of S.subjects) if (s.dirty) { delete s.dirty; await dbPut('subjects', s); } // the full-roster push settles every queued edit
-  await repairOrphanSubjectRows().catch(() => {});
+  const key = S.shoot.syncKey, chk = jobGuard();
+  await flushSubjectDeletes(); chk();
+  await cloudPushShootRow(S.shoot); chk();
+  if (S.shoot.metaDirty || S.shoot.colsDirty) { S.shoot.metaDirty = false; S.shoot.colsDirty = false; await dbPut('shoots', S.shoot); chk(); } // rename/archive/new field is now the cloud's copy too
+  const mine = S.subjects.filter(ownSub);
+  const subs = mine.map(s => subRow(s, key));
+  for (let i = 0; i < subs.length; i += 200) { await pushSubjectRows(subs.slice(i, i + 200)); chk(); }
+  for (const s of mine) if (s.dirty) { delete s.dirty; await dbPut('subjects', s); } // the full-roster push settles every queued edit
+  chk();
+  await repairOrphanSubjectRows().catch(e => { if (e instanceof JobChanged) throw e; }); chk();
   const stats = [];
-  for (const s of S.subjects) {
+  for (const s of mine) {
     const reg = myRegister(s);
     if (reg) stats.push({ shoot_key: key, subject_id: s.id, device_id: DEVICE.id, state: reg.state, ts: reg.ts, by_name: DEVICE.name || DEVICE.id });
   }
   for (let i = 0; i < stats.length; i += 300) await sbUpsert('md_status', 'shoot_key,subject_id,device_id', stats.slice(i, i + 300));
 }
 async function cloudPushCaptures(progress) {
-  const key = S.shoot.syncKey;
+  const key = S.shoot.syncKey, chk = jobGuard();
   // retry queued deletions first (undone check-ins)
   const pend = await getMeta('cloudDeletes', []);
   for (const cid of pend.slice()) {
@@ -2844,16 +2868,21 @@ async function cloudPushCaptures(progress) {
       pend.splice(pend.indexOf(cid), 1);
     } catch (e) { break; }
   }
-  await setMeta('cloudDeletes', pend);
-  const myCaps = [...S.caps.values()].flat();
+  await setMeta('cloudDeletes', pend); chk();
+  // v0.14.5: only this job's own capture records. md_captures upserts on id alone, so sending
+  // another job's capture from here would MOVE it to this job in the cloud.
+  const myCaps = [...S.caps.values()].flat().filter(ownCap);
   const cloudIds = new Set(((await sbJson(`/rest/v1/md_captures?shoot_key=eq.${key}&select=id`)) || []).map(r => r.id));
+  chk();
   let up = 0, failed = 0;
   for (const c of myCaps) {
+    chk();
     if (cloudIds.has(c.id)) { await markUploaded(c); continue; } // already there — clear it from the backlog
     const st0 = S.R.get(c.subjectId);
     if (st0 && st0.state === 'out' && st0.ts > (Date.parse(c.takenAt) || 0)) continue; // undone — don't resurrect
     const rec = await dbGet('photos', c.id);
     if (!rec) continue;
+    chk();
     if (progress) progress(`Uploading photo ${up + 1}…`);
     try {
       await sb('/storage/v1/object/mdphotos/' + key + '/' + c.id + '.jpg', { method: 'POST', headers: { 'Content-Type': 'image/jpeg', 'x-upsert': 'true' }, body: rec.blob });
@@ -2865,12 +2894,12 @@ async function cloudPushCaptures(progress) {
   return { up, failed };
 }
 async function cloudPull(progress) {
-  const key = S.shoot.syncKey;
+  const sh = S.shoot, key = sh.syncKey, chk = jobGuard();
   // a rename on another phone comes down with the shoot row; a rename made HERE and not
   // yet pushed (metaDirty) wins, so an offline rename isn't undone by the next sync
   let renamed = '', newCols = 0;
   try {
-    const meta = (await sbJson(`/rest/v1/md_shoots?sync_key=eq.${key}&select=*`)) || [];
+    const meta = (await sbJson(`/rest/v1/md_shoots?sync_key=eq.${key}&select=*`)) || []; chk();
     const m = meta[0];
     if (m) {
       if (!S.shoot.metaDirty) {
@@ -2878,18 +2907,18 @@ async function cloudPull(progress) {
         if (m.name && m.name !== S.shoot.name) { S.shoot.name = m.name; renamed = m.name; touched = true; }
         if (m.shoot_date && m.shoot_date !== (S.shoot.shootDate || '')) { S.shoot.shootDate = m.shoot_date; touched = true; }
         if ('archived' in m && !!m.archived !== !!S.shoot.archived) { S.shoot.archived = !!m.archived; touched = true; }
-        if (touched) await dbPut('shoots', S.shoot);
+        if (touched) await dbPut('shoots', S.shoot); chk();
       }
       // v0.14.4: fields added on another phone. Always a union, never a replace — and if this
       // phone holds a field the cloud's list lacks, the cloud is owed it (the tick sends it).
       if (Array.isArray(m.columns)) {
-        newCols = await adoptColumns(m.columns);
+        newCols = await adoptColumns(m.columns); chk();
         const theirs = new Set(m.columns);
-        if (!S.shoot.colsDirty && (S.shoot.columns || []).some(c => !theirs.has(c))) { S.shoot.colsDirty = true; await dbPut('shoots', S.shoot); }
+        if (!S.shoot.colsDirty && (S.shoot.columns || []).some(c => !theirs.has(c))) { S.shoot.colsDirty = true; await dbPut('shoots', S.shoot); } chk();
       }
     }
-  } catch (e) { /* not fatal — carry on with the roster pull */ }
-  const subs = (await sbJson(`/rest/v1/md_subjects?shoot_key=eq.${key}&select=*`)) || [];
+  } catch (e) { if (e instanceof JobChanged) throw e; /* otherwise not fatal — carry on with the roster pull */ }
+  const subs = (await sbJson(`/rest/v1/md_subjects?shoot_key=eq.${key}&select=*`)) || []; chk();
   let addSub = 0, remSub = 0, flagChanged = 0, editSub = 0;
   for (const ms of subs) {
     if (ms.deleted) {
@@ -2897,11 +2926,11 @@ async function cloudPull(progress) {
       const si = S.subjects.findIndex(x => x.id === ms.id);
       if (si >= 0) {
         const sub = S.subjects[si];
-        for (const c of (S.caps.get(sub.id) || [])) { await dbDel('captures', c.id); await dbDel('photos', c.id); }
+        for (const c of (S.caps.get(sub.id) || [])) { await dbDel('captures', c.id); await dbDel('photos', c.id); } chk();
         S.caps.delete(sub.id);
-        await dbDel('remote', S.shoot.id + '|' + sub.id);
+        await dbDel('remote', S.shoot.id + '|' + sub.id); chk();
         S.R.delete(sub.id);
-        await subDel(S.shoot.id, sub.id);
+        await subDel(S.shoot.id, sub.id); chk();
         S.subjects.splice(si, 1);
         remSub++;
       }
@@ -2911,12 +2940,13 @@ async function cloudPull(progress) {
     if (!s) {
       // v0.14.0: no one is held back any more. Before the re-key this line skipped anyone
       // whose id another job on this device happened to hold — and their photos with them.
-      s = { id: ms.id, shootId: S.shoot.id, first: ms.first_name || '', last: ms.last_name || '', extra: ms.extra || {}, added: !!ms.added, handled: !!ms.handled, flag: ms.flag || '', flagTs: +ms.flag_ts || 0, deviceId: 'cloud', updatedAt: ms.updated_at || nowISO(), ...stampFrom(ms) };
-      await dbPut('subjects', s); S.subjects.push(s); addSub++;
+      s = { id: ms.id, shootId: sh.id, first: ms.first_name || '', last: ms.last_name || '', extra: ms.extra || {}, added: !!ms.added, handled: !!ms.handled, flag: ms.flag || '', flagTs: +ms.flag_ts || 0, deviceId: 'cloud', updatedAt: ms.updated_at || nowISO(), ...stampFrom(ms) };
+      await dbPut('subjects', s); chk();
+      S.subjects.push(s); addSub++;
     } else {
-      if (ms.handled && !s.handled) { s.handled = true; await dbPut('subjects', s); }
+      if (ms.handled && !s.handled) { s.handled = true; await dbPut('subjects', s); } chk();
       // provenance only ever fills IN — a row that never had it adopts the cloud's
-      if (!s.addedAt && (ms.added_at || ms.added_by)) { s.addedAt = ms.added_at || ''; s.addedBy = ms.added_by || ''; await dbPut('subjects', s); }
+      if (!s.addedAt && (ms.added_at || ms.added_by)) { s.addedAt = ms.added_at || ''; s.addedBy = ms.added_by || ''; await dbPut('subjects', s); } chk();
       // roster edits made on another phone — a corrected name, a second team folded in at
       // import — newest wins; an edit this phone hasn't sent yet always wins over the cloud
       const remoteT = Date.parse(ms.updated_at || '') || 0, localT = Date.parse(s.updatedAt || '') || 0;
@@ -2924,12 +2954,12 @@ async function cloudPull(progress) {
         const nf = ms.first_name || '', nl = ms.last_name || '', ne = ms.extra || {};
         if (nf !== s.first || nl !== s.last || JSON.stringify(ne) !== JSON.stringify(s.extra || {})) {
           s.first = nf; s.last = nl; s.extra = ne; s.updatedAt = ms.updated_at;
-          await dbPut('subjects', s); editSub++;
+          await dbPut('subjects', s); editSub++; chk();
         }
       }
       // absent / no-longer-there marks travel like check-ins: newest wins
       if (+ms.flag_ts && +ms.flag_ts > (s.flagTs || 0) && (ms.flag || '') !== (s.flag || '')) {
-        await setFlag(s, ms.flag || '', +ms.flag_ts, 'cloud');
+        await setFlag(s, ms.flag || '', +ms.flag_ts, 'cloud'); chk();
         flagChanged++;
       }
     }
@@ -2939,17 +2969,17 @@ async function cloudPull(progress) {
   // push sends their roster rows and every other phone can finally see their photos
   const cloudSubjIds = new Set(subs.map(r => r.id));
   for (const ls of S.subjects) {
-    if (!cloudSubjIds.has(ls.id) && !ls.dirty) { ls.dirty = 1; await dbPut('subjects', ls); }
+    if (!cloudSubjIds.has(ls.id) && !ls.dirty) { ls.dirty = 1; await dbPut('subjects', ls); } chk();
   }
-  const stats = (await sbJson(`/rest/v1/md_status?shoot_key=eq.${key}&select=*`)) || [];
+  const stats = (await sbJson(`/rest/v1/md_status?shoot_key=eq.${key}&select=*`)) || []; chk();
   let stChanged = 0;
   for (const r of stats) {
     if (r.device_id === DEVICE.id) continue;
     if (S.subjects.find(x => x.id === r.subject_id)) {
-      if (await setStatus(r.subject_id, r.state, +r.ts, r.by_name || 'cloud')) stChanged++;
+      if (await setStatus(r.subject_id, r.state, +r.ts, r.by_name || 'cloud')) stChanged++; chk();
     }
   }
-  const caps = (await sbJson(`/rest/v1/md_captures?shoot_key=eq.${key}&select=*`)) || [];
+  const caps = (await sbJson(`/rest/v1/md_captures?shoot_key=eq.${key}&select=*`)) || []; chk();
   const cloudIdSet = new Set(caps.map(c => c.id));
   // reconcile the upload backlog against what's actually up there, in BOTH directions:
   // anything the cloud already holds stops counting as waiting (settles photos from
@@ -2962,7 +2992,7 @@ async function cloudPull(progress) {
     else if (c.up && !cloudIdSet.has(c.id)) {
       const st = S.R.get(c.subjectId);
       if (!(st && st.state === 'out' && st.ts > (Date.parse(c.takenAt) || 0))) { // not an undo — really missing
-        delete c.up; await dbPut('captures', c);
+        delete c.up; await dbPut('captures', c); chk();
       }
     }
   }
@@ -2973,14 +3003,14 @@ async function cloudPull(progress) {
       if (c.deviceId === DEVICE.id || cloudIdSet.has(c.id)) continue;
       const st0 = S.R.get(sid);
       if (st0 && st0.state === 'out' && st0.ts > (Date.parse(c.takenAt) || 0)) {
-        await dbDel('captures', c.id);
-        await dbDel('photos', c.id);
+        await dbDel('captures', c.id); chk();
+        await dbDel('photos', c.id); chk();
         S.caps.set(sid, S.caps.get(sid).filter(x => x.id !== c.id));
       }
     }
   }
   const localIds = new Set([...S.caps.values()].flat().map(c => c.id));
-  const pendDel = new Set(await getMeta('cloudDeletes', []));
+  const pendDel = new Set(await getMeta('cloudDeletes', [])); chk();
   let got = 0;
   for (const mc of caps) {
     if (localIds.has(mc.id) || pendDel.has(mc.id)) continue;
@@ -2988,21 +3018,27 @@ async function cloudPull(progress) {
     const st = S.R.get(mc.subject_id);
     const takenTs = Date.parse(mc.taken_at) || 0;
     if (st && st.state === 'out' && st.ts > takenTs) continue; // undone check-in — don't resurrect
+    // v0.14.5: captures are stored by id alone — one that another job on this device already
+    // holds stays where it is, whatever the cloud row says
+    const held = await dbGet('captures', mc.id); chk();
+    if (held && held.shootId !== sh.id) continue;
     if (progress) progress(`Downloading photo ${got + 1}…`);
     let blob;
-    try { blob = await (await sb('/storage/v1/object/mdphotos/' + key + '/' + mc.id + '.jpg')).blob(); } catch (e) { continue; }
+    try { blob = await (await sb('/storage/v1/object/mdphotos/' + key + '/' + mc.id + '.jpg')).blob(); } catch (e) { continue; } chk();
     const img = new Image();
     const u = URL.createObjectURL(blob);
     try { await new Promise((res, rej) => { img.onload = res; img.onerror = rej; img.src = u; }); }
     catch (e) { URL.revokeObjectURL(u); continue; }
-    const thumb = await scaleBlob(img, img.naturalWidth, img.naturalHeight, 180, 0.7);
+    chk();
+    const thumb = await scaleBlob(img, img.naturalWidth, img.naturalHeight, 180, 0.7); chk();
     URL.revokeObjectURL(u);
-    const cap = { id: mc.id, shootId: S.shoot.id, subjectId: mc.subject_id, thumb, takenAt: mc.taken_at || nowISO(), deviceId: mc.device_id || 'cloud' };
-    await dbPut('captures', cap);
-    await dbPut('photos', { id: cap.id, blob });
+    const cap = { id: mc.id, shootId: sh.id, subjectId: mc.subject_id, thumb, takenAt: mc.taken_at || nowISO(), deviceId: mc.device_id || 'cloud' };
+    await dbPut('photos', { id: cap.id, blob });   // both records are stamped with the job this pull began on,
+    await dbPut('captures', cap);                  // so they are written as a pair before the guard
+    chk();
     if (!S.caps.has(cap.subjectId)) S.caps.set(cap.subjectId, []);
     S.caps.get(cap.subjectId).push(cap);
-    await setStatus(cap.subjectId, 'in', takenTs || Date.now(), mc.device_name || 'cloud');
+    await setStatus(cap.subjectId, 'in', takenTs || Date.now(), mc.device_name || 'cloud'); chk();
     got++;
   }
   for (const arr of S.caps.values()) arr.sort((a, b) => a.takenAt < b.takenAt ? -1 : 1);
@@ -3021,8 +3057,8 @@ const AUTO_SYNC_MS = 45000;      // quiet cadence when everything is up to date
 const AUTO_SYNC_BUSY_MS = 12000; // faster while there's a backlog to clear
 let autoSyncTimer = null;
 /* our own captures the cloud hasn't confirmed yet (pulled copies belong to other phones) */
-const pendingUploads = () => [...S.caps.values()].flat().filter(c => !c.up && c.deviceId === DEVICE.id);
-const pendingSubjects = () => S.subjects.filter(s => s.dirty);
+const pendingUploads = () => [...S.caps.values()].flat().filter(c => !c.up && c.deviceId === DEVICE.id && ownCap(c));
+const pendingSubjects = () => S.subjects.filter(s => s.dirty && ownSub(s));
 const pendingCount = () => (S.shoot ? pendingUploads().length : 0);
 async function markUploaded(cap) { if (!cap.up) { cap.up = 1; await dbPut('captures', cap); } }
 function markSubjectDirty(s) { s.dirty = 1; }
@@ -3032,13 +3068,15 @@ function scheduleAutoSync(delay) {
 }
 /* upload a few waiting photos; stop at the first failure and let the next tick retry */
 async function pushPendingCaptures(limit) {
-  const key = S.shoot.syncKey;
+  const key = S.shoot.syncKey, chk = jobGuard();
   let up = 0;
   for (const c of pendingUploads().slice(0, limit || 4)) {
+    chk();
     const rec = await dbGet('photos', c.id);
     if (!rec) { await markUploaded(c); continue; } // photo's gone locally — nothing to send
+    chk();
     try {
-      const s = S.subjects.find(x => x.id === c.subjectId);
+      const s = S.subjects.find(x => x.id === c.subjectId && ownSub(x));
       // the person rides along with their photo — a capture row must never exist in the
       // cloud without its roster row (the Salida walk-up hole: photos went up, people didn't)
       if (s) await sbUpsert('md_subjects', 'shoot_key,id', [{ shoot_key: key, id: s.id, first_name: s.first, last_name: s.last, extra: s.extra || {}, added: !!s.added, handled: !!s.handled, flag: s.flag || '', flag_ts: s.flagTs || 0, updated_at: s.updatedAt || nowISO() }]);
@@ -3068,13 +3106,16 @@ async function pushPendingCaptures(limit) {
    photos, and if it is wrong Bill can see the person and delete them (which tombstones
    only this job's copy — deletes are scoped by shoot_key). */
 async function repairOrphanSubjectRows() {
+  const chk = jobGuard();
   const have = new Set(S.subjects.map(x => x.id));
   const seen = new Set();
   let fixed = 0;
-  for (const c of [...S.caps.values()].flat()) {
+  // v0.14.5: only a capture record that is really this job's counts as evidence
+  for (const c of [...S.caps.values()].flat().filter(ownCap)) {
     if (have.has(c.subjectId) || seen.has(c.subjectId)) continue;
     seen.add(c.subjectId);
     const other = (await subAnywhere(c.subjectId)).find(x => x.shootId !== S.shoot.id);
+    chk();
     if (!other) continue;   // nobody on this device by that key — nothing to copy
     const s = {
       id: other.id, shootId: S.shoot.id, first: other.first, last: other.last,
@@ -3082,7 +3123,7 @@ async function repairOrphanSubjectRows() {
       flag: other.flag || '', flagTs: other.flagTs || 0,
       dirty: 1, deviceId: 'repair', updatedAt: nowISO(), ...stampFrom(other)
     };
-    await dbPut('subjects', s);
+    await dbPut('subjects', s); chk();
     S.subjects.push(s);
     have.add(s.id);
     fixed++;
@@ -3094,9 +3135,9 @@ async function repairOrphanSubjectRows() {
 async function pushDirtySubjects() {
   const dirty = pendingSubjects();
   if (!dirty.length) return 0;
-  const key = S.shoot.syncKey;
+  const key = S.shoot.syncKey, chk = jobGuard();
   const rows = dirty.map(s => subRow(s, key));
-  for (let i = 0; i < rows.length; i += 100) await pushSubjectRows(rows.slice(i, i + 100));
+  for (let i = 0; i < rows.length; i += 100) { await pushSubjectRows(rows.slice(i, i + 100)); chk(); }
   for (const s of dirty) { delete s.dirty; await dbPut('subjects', s); }
   return dirty.length;
 }
@@ -3109,12 +3150,15 @@ function paintPending() {
 }
 async function autoSyncTick() {
   // runs wherever you are inside a shoot — the capture screen included
-  if (!cloudReady() || !navigator.onLine || cloudBusy || !S.shoot || !S.shoot.syncKey) {
+  if (!cloudReady() || !navigator.onLine || cloudBusy || S.switching || !S.shoot || !S.shoot.syncKey) {
     return scheduleAutoSync();
   }
   cloudBusy = true;
   try {
+    const chk = jobGuard();
+    const stop = e => { if (e instanceof JobChanged) throw e; };
     const r = await cloudPull(null);   // pull first, always — undo knowledge before uploads
+    chk();
     if (r.renamed) { setHeaderName(r.renamed); toast(`☁ Renamed to “${r.renamed}”`, true); }
     if (r.got || r.addSub || r.remSub || r.stChanged || r.flagChanged || r.editSub) {
       if (r.got) toast(`☁ +${r.got} check-in${r.got > 1 ? 's' : ''} from cloud`, true);
@@ -3123,17 +3167,19 @@ async function autoSyncTick() {
     }
     if (r.newCols) toast(`☁ ${r.newCols} new field${r.newCols > 1 ? 's' : ''} added to this job`, true);
     if (S.shoot.colsDirty) {           // a field added here — after the pull, so the row we send is current
+      const sh = S.shoot;
       try {
-        await cloudPushShootRow(S.shoot);
-        S.shoot.colsDirty = false; S.shoot.metaDirty = false;
-        await dbPut('shoots', S.shoot);
+        await cloudPushShootRow(sh);
+        sh.colsDirty = false; sh.metaDirty = false;
+        await dbPut('shoots', sh);
       } catch (e) { /* next tick */ }
+      chk();
     }
     const before = pendingCount();
-    await flushSubjectDeletes().catch(() => {});
-    await pushDirtySubjects().catch(() => {});
-    await repairOrphanSubjectRows().catch(() => {});
-    const sent = await pushPendingCaptures(4);
+    await flushSubjectDeletes().catch(() => {}); chk();
+    await pushDirtySubjects().catch(stop); chk();
+    await repairOrphanSubjectRows().catch(stop); chk();
+    const sent = await pushPendingCaptures(4); chk();
     if (sent && !pendingCount() && before) toast(`☁ All ${before} photo${before > 1 ? 's' : ''} uploaded ✓`, true);
     paintPending();
   } catch (e) { /* quiet — next tick retries */ }
@@ -3151,15 +3197,17 @@ async function cloudSyncNow() {
   try {
     toast('Cloud sync…');
     // pull FIRST so fresh undo/status knowledge arrives before we decide what to upload
-    const pull = await cloudPull(m => toast(m));
-    await cloudPushShootMeta();
-    const res = await cloudPushCaptures(m => toast(m));
+    const chk = jobGuard();
+    const pull = await cloudPull(m => toast(m)); chk();
+    await cloudPushShootMeta(); chk();
+    const res = await cloudPushCaptures(m => toast(m)); chk();
     const left = pendingCount();
     toast(`Cloud ${left ? '⚠' : '✓'} down ${pull.got}, up ${res.up} photo${res.up === 1 ? '' : 's'}` +
       `${pull.addSub ? `, +${pull.addSub} people` : ''}${pull.remSub ? `, −${pull.remSub} removed` : ''}` +
       `${left ? ` — ${left} still waiting, keep this phone online` : ''}`, !left);
     route();
   } catch (e) {
+    if (e instanceof JobChanged) { cloudBusy = false; scheduleAutoSync(1500); return; } // the new job syncs on its own tick
     console.error(e);
     const msg = /column|schema cache|PGRST/i.test(e.message || '')
       ? 'Cloud database needs an update — run MIGRATION_v0.10.sql in Supabase (see Sync check)'
@@ -3172,6 +3220,7 @@ async function cloudSyncNow() {
 /* fire-and-forget push of one fresh capture (called right after the shutter) */
 async function cloudPushOne(cap, s) {
   if (!cloudReady() || !navigator.onLine || !S.shoot.syncKey) return;
+  if (!ownCap(cap)) return;
   try {
     const key = S.shoot.syncKey;
     const rec = await dbGet('photos', cap.id);

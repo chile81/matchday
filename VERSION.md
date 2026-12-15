@@ -1,10 +1,21 @@
 # MatchDay — version record (source of truth for the live app)
 
-LIVE on vvpmatchingapp.netlify.app: v0.14.1 until Bill deploys v0.14.3.
-Deploy = drag the zip contents (index.html, sw.js, manifest.webmanifest, icon-192.png,
+LIVE on vvpmatchingapp.netlify.app: **v0.14.5** (deployed by Bill 2026-12-11).
+Built, not yet deployed: v0.14.6.
+Deploy = drag the contents of app/ (index.html, sw.js, manifest.webmanifest, icon-192.png,
 icon-512.png, qrcode.js, jsqr.js) onto Netlify. SQL migrations are NOT run by a deploy.
-Supabase migrations run: v0.10, v0.12, v0.14 (all done). v0.14.3 needs no SQL.
+Database: migrations v0.10, v0.12, v0.14 run; v0.15 write guards applied 2026-12-15
+(sql/MIGRATION_v0.15_guards.sql — triggers only, no app version depends on them).
+Other tools that write to these tables: read docs/EXTERNAL_WRITES.md first.
 
+- v0.14.6 (2026-12-15) — A device that is behind no longer overwrites the cloud. The first
+  unsent change to a person snapshots the values it started from; before that person is
+  pushed (and at every pull) the cloud's row is merged field by field — the device keeps
+  only what it changed. Fixes: marking a kid Absent on a phone that had not synced sent its
+  old field values (e.g. blank emails) back over newer ones. Renaming a job / changing its
+  date now sends the job row only (it used to push the whole roster with no pull first).
+  "Fill from names" now queues like any edit. NO SQL needed by the app.
+  tests/test_v0146.js (17 checks; 4 fail on v0.14.5).
 - v0.14.5 (2026-12-10) — FIX: a person/photo could leak from one job into the next one opened.
   Found 12-10: a Centauri HS Winter coach appeared as "added" on Salida HS Winter. Cause: sync
   routines read the open job from S across network awaits; switching jobs while a photo was
@@ -16,7 +27,7 @@ Supabase migrations run: v0.10, v0.12, v0.14 (all done). v0.14.3 needs no SQL.
   while a job is loading. Interrupted work resumes next time that job is open. NO SQL.
   Likely also the real origin of the 09-03 Avery Duran / Antonito row. Cloud data for the
   12-10 case was repaired by hand (capture back to Centauri, Salida row tombstoned).
-  tests/test_v0145.js (16 checks; 10 fail on v0.14.4). NOT YET DEPLOYED.
+  tests/test_v0145.js (16 checks; 10 fail on v0.14.4).
 - v0.14.4 (2026-11-17) — Add a field to a job while on site. "＋ Add a field to this job" on
   every person's page (and in Sync & Export): name it (Jersey #, Position, …), the box drops
   into the open form without losing anything typed, and it is on every person in the job.

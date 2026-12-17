@@ -16,6 +16,12 @@ Other tools that write to these tables: read docs/EXTERNAL_WRITES.md first.
   date now sends the job row only (it used to push the whole roster with no pull first).
   "Fill from names" now queues like any edit. NO SQL needed by the app.
   tests/test_v0146.js (17 checks; 4 fail on v0.14.5).
+  Also in v0.14.6 (added 12-17): staying signed in. Kelly's PC was silently signed out of
+  the cloud 12-14 → 12-17 (every one-time renewal token for its session revoked) and a
+  job loaded on it never left the machine. The hourly sign-in renewal is now made once at
+  a time (shared promise in a window, Web Lock across windows; a window that finds a newer
+  saved token uses it), and a refused sign-in shows a red warning on the home screen, the
+  roster and Settings until Reconnect. tests/test_v0146_signin.js (14 checks).
 - v0.14.5 (2026-12-10) — FIX: a person/photo could leak from one job into the next one opened.
   Found 12-10: a Centauri HS Winter coach appeared as "added" on Salida HS Winter. Cause: sync
   routines read the open job from S across network awaits; switching jobs while a photo was

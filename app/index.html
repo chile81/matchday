@@ -145,7 +145,7 @@ a{color:var(--accent2);}
    MatchDay v0.1 — offline roster check-in & reference capture
    Vibrant Valley Photography
    ============================================================ */
-const VERSION = '0.14.5';
+const VERSION = '0.14.6';
 
 /* ---------- tiny helpers ---------- */
 const $ = sel => document.querySelector(sel);
@@ -686,6 +686,7 @@ async function renderHome() {
     <div class="content">
       <button class="btn primary" id="newShootBtn" style="margin-bottom:10px">${ICONS.add.replace('svg ', 'svg width=18 ')} New Shoot from CSV</button>
       <button class="btn" id="receiveShootBtn" style="margin-bottom:16px">${ICONS.qr.replace('svg ', 'svg width=18 ')} Receive shoot from another phone</button>
+      <div id="cloudDownHome"></div>
       ${cards.join('') || '<div class="empty">No active shoots.<br>Load a roster CSV to get started —<br>it all works offline after that.</div>'}
       <div id="cloudShoots"></div>
       ${archCards.length ? `
@@ -707,6 +708,7 @@ async function renderHome() {
     await setArchived(sh, true);
     renderHome();
   });
+  paintCloudDown();
   renderCloudShoots(shoots).catch(() => {});
 }
 /* archive is a shared business fact: it syncs to every device via the shoot row */
@@ -1073,8 +1075,10 @@ async function foldNewRows(rows) {
     out.added++;
   };
   const mergeRow = async (r, twin) => {
+    const before = twin.dirty ? null : snapVals(twin);
     const changes = mergeExtra(twin, r.extra);
     if (!changes.length) { out.skipped++; return; }
+    if (before) twin.base = before;
     twin.updatedAt = nowISO();
     twin.dirty = 1;   // the cloud, and from there every other phone, learns the new team
     await dbPut('subjects', twin);
@@ -1213,6 +1217,40 @@ const flagOf = s => (s && FLAGS[s.flag]) ? s.flag : '';
 const isExcused = s => !isDone(s) && !!flagOf(s);
 const excusedCount = () => S.subjects.filter(isExcused).length;
 const absentList = () => S.subjects.filter(s => flagOf(s) === 'absent' && !isDone(s));
+/* ---------- v0.14.6: an edit sends only what this device actually changed ----------
+   A person's row is pushed whole (name + every field). So a phone whose copy was behind —
+   offline since before the office merged parent emails in from outside the app — and which
+   then marked a kid Absent, sent its OLD emails back up over the new ones.
+   Now the first local change to a person keeps a snapshot of the values it started from
+   (`base`). Before that person is pushed, the cloud's current row is compared field by
+   field: anything this device did not change since `base` takes the cloud's value; only
+   what it really edited wins. `base` never leaves the device. */
+const snapVals = s => ({ first: s.first || '', last: s.last || '', extra: { ...(s.extra || {}) } });
+function markBase(s) { if (s && !s.dirty) s.base = snapVals(s); }   // call BEFORE the first unsent change
+function mergeFromCloud(s, ms) {
+  const b = s.base;
+  if (!b) return false;                       // edited before v0.14.6: no record of what changed, local stands
+  const cf = ms.first_name || '', cl = ms.last_name || '', ce = (ms.extra && typeof ms.extra === 'object') ? ms.extra : {};
+  let changed = false;
+  if ((s.first || '') === b.first && (s.first || '') !== cf) { s.first = cf; changed = true; }
+  if ((s.last || '') === b.last && (s.last || '') !== cl) { s.last = cl; changed = true; }
+  s.extra = s.extra || {};
+  for (const k of Object.keys(ce)) {
+    const lv = s.extra[k] ?? '', bv = (b.extra || {})[k] ?? '', cv = ce[k] ?? '';
+    if (lv === bv && lv !== cv) { s.extra[k] = cv; changed = true; }
+  }
+  s.base = { first: cf, last: cl, extra: { ...ce } };   // what is still different from this is ours
+  return changed;
+}
+/* an unsent edit meets the cloud's current row; true = the local record was touched.
+   The timestamp moves past the cloud's so the merged row is the newest everywhere
+   (phones — and since the v0.15 database guard, the server — ignore an older one). */
+function reconcileDirty(s, ms) {
+  let touched = mergeFromCloud(s, ms);
+  const remoteT = Date.parse(ms.updated_at || '') || 0, localT = Date.parse(s.updatedAt || '') || 0;
+  if (touched || remoteT >= localT) { s.updatedAt = nowISO(); touched = true; }
+  return touched;
+}
 /* last-write-wins, same rule as check-in status, so phones agree */
 async function setFlag(s, val, ts, by) {
   ts = ts || Date.now();
@@ -1221,8 +1259,7 @@ async function setFlag(s, val, ts, by) {
   s.flag = val || '';
   s.flagTs = ts;
   s.flagBy = by || DEVICE.name || DEVICE.id;
-  s.updatedAt = nowISO();
-  if (by !== 'cloud' && by !== 'other phone') s.dirty = 1; // ours to send
+  if (by !== 'cloud' && by !== 'other phone') { markBase(s); s.updatedAt = nowISO(); s.dirty = 1; } // ours to send
   await dbPut('subjects', s);
   return true;
 }
@@ -1295,6 +1332,7 @@ function renderRoster() {
     </div>
     <div class="count" id="countLine" style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
       <span id="countText" style="flex:1"></span>
+      <button class="chip sm" id="cloudDownChip" style="display:none;margin:0;flex:none;border-color:var(--bad);color:var(--bad);font-weight:600"></button>
       <button class="chip sm" id="pendChip" style="display:none;margin:0;flex:none;border-color:var(--accent);color:var(--accent2)"></button>
       <button class="chip sm" id="wrapUpBtn" style="display:none;margin:0;flex:none">Mark who's missing →</button>
     </div>
@@ -2021,6 +2059,7 @@ async function renderSubject(subjectId) {
   const commit = async () => {                 // writes the form; false = nothing valid to write
     const f = readForm();
     if (!f.first && !f.last) { toast('Enter a name'); return false; }
+    if (!isNew) markBase(s);
     s.first = f.first; s.last = f.last;
     s.extra = Object.assign(s.extra || {}, f.extra);
     s.updatedAt = nowISO();
@@ -2619,7 +2658,10 @@ function exportSheet() {
     await dbPut('shoots', S.shoot);
     toast(msg, true);
     if (cloudReady() && navigator.onLine && S.shoot.syncKey) {
-      try { await cloudPushShootMeta(); } catch (e) { /* next Cloud Sync carries it */ }
+      // v0.14.6: the job row only. This used to push every person on the roster too, straight
+      // from this device's copy with no pull first — a stale copy overwrote the whole job.
+      const sh = S.shoot;
+      try { await cloudPushShootRow(sh); sh.metaDirty = false; sh.colsDirty = false; await dbPut('shoots', sh); } catch (e) { /* next sync carries it */ }
     }
     if (location.hash.startsWith('#/shoot/')) setHeaderName(S.shoot.name);
   };
@@ -2669,8 +2711,10 @@ function exportSheet() {
       for (const s of S.subjects) {
         if (!(s.first || s.last) || String((s.extra || {})[f.col] || '').trim()) continue;
         s.extra = s.extra || {};
+        markBase(s);
         s.extra[f.col] = buildName(f.fmt, s.first, s.last);
         s.updatedAt = nowISO();
+        s.dirty = 1;   // v0.14.6: travels on the next tick like any other edit
         await dbPut('subjects', s);
         n++;
       }
@@ -2730,21 +2774,70 @@ async function cloudSignIn(url, anon, email, password) {
   const j = await r.json();
   CLOUD = { url, anon, email, access: j.access_token, refresh: j.refresh_token, exp: Date.now() + ((j.expires_in || 3600) - 120) * 1000 };
   await setMeta('cloud', CLOUD);
+  setCloudDown(false);
+}
+/* ---------- v0.14.6: staying signed in, and saying so when we are not ----------
+   The sign-in is renewed about once an hour with a one-time token. Two requests renewing
+   at the same moment — the background tick and a photo upload, or two windows of the app
+   on the desk PC — both presented the same one-time token; the server treats the second
+   use as theft and cancels the whole sign-in. From then on every sync failed, and the tick
+   swallowed the error: Kelly's PC sat signed out for three days (12-14 → 12-17) with no
+   sign of it, and a job she loaded never left the machine.
+   Now: one renewal at a time in this window (shared promise) and across windows (Web Lock);
+   a window that finds another already renewed just uses that token; and when the server
+   really has ended the sign-in, the home screen and the roster say so until it is fixed. */
+let CLOUD_DOWN = false;     // the server refused our sign-in — nothing syncs until Reconnect
+let _cloudRefreshing = null;
+function setCloudDown(v) {
+  if (CLOUD_DOWN === v) return;
+  CLOUD_DOWN = v;
+  if (v) toast('☁ Signed out of Cloud Sync — Settings → Reconnect');
+  paintCloudDown();
+}
+function paintCloudDown() {
+  const msg = '☁ This device is signed out of Cloud Sync — nothing here is reaching the other devices. Tap to sign in again.';
+  const home = $('#cloudDownHome');
+  if (home) home.innerHTML = CLOUD_DOWN ? `<div class="card" id="cloudDownCard" style="cursor:pointer;border-color:var(--bad);color:var(--bad);font-weight:600;font-size:14px;line-height:1.45">${msg}</div>` : '';
+  const chip = $('#cloudDownChip');
+  if (chip) { chip.style.display = CLOUD_DOWN ? '' : 'none'; chip.textContent = '☁ Signed out — tap to reconnect'; chip.onclick = () => nav('/settings'); }
+  const card = $('#cloudDownCard');
+  if (card) card.onclick = () => nav('/settings');
 }
 async function cloudToken() {
   if (!cloudReady()) throw new Error('Cloud Sync not set up');
   if (CLOUD.access && Date.now() < (CLOUD.exp || 0)) return CLOUD.access;
-  const r = await fetch(CLOUD.url + '/auth/v1/token?grant_type=refresh_token', {
-    method: 'POST', headers: { apikey: CLOUD.anon, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ refresh_token: CLOUD.refresh })
-  });
-  if (!r.ok) throw new Error('cloud session expired — reconnect in Settings');
-  const j = await r.json();
-  CLOUD.access = j.access_token;
-  CLOUD.refresh = j.refresh_token || CLOUD.refresh;
-  CLOUD.exp = Date.now() + ((j.expires_in || 3600) - 120) * 1000;
-  await setMeta('cloud', CLOUD);
-  return CLOUD.access;
+  if (!_cloudRefreshing) _cloudRefreshing = cloudRefresh().finally(() => { _cloudRefreshing = null; });
+  return _cloudRefreshing;
+}
+async function cloudRefresh() {
+  const adoptSaved = async () => {   // another window of the app may already hold a newer sign-in
+    const saved = await getMeta('cloud', null);
+    if (saved && saved.refresh && saved.url === CLOUD.url && (saved.refresh !== CLOUD.refresh || (saved.exp || 0) > (CLOUD.exp || 0))) { CLOUD = saved; return true; }
+    return false;
+  };
+  const run = async () => {
+    await adoptSaved();
+    if (CLOUD.access && Date.now() < (CLOUD.exp || 0)) { setCloudDown(false); return CLOUD.access; }
+    const used = CLOUD.refresh;
+    const r = await fetch(CLOUD.url + '/auth/v1/token?grant_type=refresh_token', {
+      method: 'POST', headers: { apikey: CLOUD.anon, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ refresh_token: used })
+    });
+    if (!r.ok) {
+      // a window without Web Locks may have renewed between our read and our request
+      if (await adoptSaved() && CLOUD.refresh !== used && CLOUD.access && Date.now() < (CLOUD.exp || 0)) { setCloudDown(false); return CLOUD.access; }
+      if (r.status === 400 || r.status === 401 || r.status === 403) setCloudDown(true);   // refused, not merely unreachable
+      throw new Error('cloud session expired — reconnect in Settings');
+    }
+    const j = await r.json();
+    CLOUD.access = j.access_token;
+    CLOUD.refresh = j.refresh_token || CLOUD.refresh;
+    CLOUD.exp = Date.now() + ((j.expires_in || 3600) - 120) * 1000;
+    await setMeta('cloud', CLOUD);
+    setCloudDown(false);
+    return CLOUD.access;
+  };
+  return (navigator.locks && navigator.locks.request) ? navigator.locks.request('matchday-cloud-refresh', run) : run();
 }
 async function sb(path, opts = {}) {
   const tok = await cloudToken();
@@ -2809,8 +2902,15 @@ async function cloudPushOneSubject(s) {
   if (!cloudReady() || !navigator.onLine || !S.shoot || !S.shoot.syncKey) return false;
   if (!ownSub(s)) return false;   // v0.14.5: a person from another job is never sent under this job's key
   try {
-    await pushSubjectRows([subRow(s, S.shoot.syncKey)]);
-    if (s.dirty) { delete s.dirty; await dbPut('subjects', s); }
+    const key = S.shoot.syncKey, chk = jobGuard();
+    if (s.dirty) {   // v0.14.6: fold in whatever changed in the cloud since this device last looked
+      const cur = ((await sbJson(`/rest/v1/md_subjects?shoot_key=eq.${key}&id=eq.${encodeURIComponent(s.id)}&select=first_name,last_name,extra,updated_at,deleted`)) || [])[0];
+      chk();
+      if (cur && cur.deleted) return false;            // deleted elsewhere — the next pull removes them here
+      if (cur && reconcileDirty(s, cur)) { await dbPut('subjects', s); chk(); }
+    }
+    await pushSubjectRows([subRow(s, key)]); chk();
+    if (s.dirty) { delete s.dirty; delete s.base; await dbPut('subjects', s); }
     return true;
   } catch (e) { return false; }
 }
@@ -2847,7 +2947,7 @@ async function cloudPushShootMeta() {
   const mine = S.subjects.filter(ownSub);
   const subs = mine.map(s => subRow(s, key));
   for (let i = 0; i < subs.length; i += 200) { await pushSubjectRows(subs.slice(i, i + 200)); chk(); }
-  for (const s of mine) if (s.dirty) { delete s.dirty; await dbPut('subjects', s); } // the full-roster push settles every queued edit
+  for (const s of mine) if (s.dirty) { delete s.dirty; delete s.base; await dbPut('subjects', s); } // the full-roster push settles every queued edit
   chk();
   await repairOrphanSubjectRows().catch(e => { if (e instanceof JobChanged) throw e; }); chk();
   const stats = [];
@@ -2956,6 +3056,9 @@ async function cloudPull(progress) {
           s.first = nf; s.last = nl; s.extra = ne; s.updatedAt = ms.updated_at;
           await dbPut('subjects', s); editSub++; chk();
         }
+      } else if (s.dirty && reconcileDirty(s, ms)) {
+        // v0.14.6: an unsent edit keeps only the fields it changed; the rest follow the cloud
+        await dbPut('subjects', s); editSub++; chk();
       }
       // absent / no-longer-there marks travel like check-ins: newest wins
       if (+ms.flag_ts && +ms.flag_ts > (s.flagTs || 0) && (ms.flag || '') !== (s.flag || '')) {
@@ -3138,10 +3241,11 @@ async function pushDirtySubjects() {
   const key = S.shoot.syncKey, chk = jobGuard();
   const rows = dirty.map(s => subRow(s, key));
   for (let i = 0; i < rows.length; i += 100) { await pushSubjectRows(rows.slice(i, i + 100)); chk(); }
-  for (const s of dirty) { delete s.dirty; await dbPut('subjects', s); }
+  for (const s of dirty) { delete s.dirty; delete s.base; await dbPut('subjects', s); }
   return dirty.length;
 }
 function paintPending() {
+  paintCloudDown();
   const chip = $('#pendChip');
   if (!chip) return;
   const n = pendingCount();
@@ -3727,7 +3831,7 @@ async function renderSettings() {
         <div class="meta" style="margin-top:6px">MatchDay v${VERSION} — works fully offline once installed.</div>
       </div>
       <div class="card" style="margin-top:16px">
-        <h3>Cloud Sync ${cloudReady() ? '<span class="tag" style="color:var(--good)">connected</span>' : '<span class="tag">not set up</span>'}</h3>
+        <h3>Cloud Sync ${CLOUD_DOWN ? '<span class="tag" style="color:var(--bad);border-color:var(--bad)">signed out — enter the password and Reconnect</span>' : cloudReady() ? '<span class="tag" style="color:var(--good)">connected</span>' : '<span class="tag">not set up</span>'}</h3>
         <div class="meta" style="margin-bottom:10px">Optional. With internet, phones share check-ins AND photos automatically through your own free Supabase project. Offline QR sync keeps working either way.</div>
         <label class="f">Supabase project URL</label>
         <input type="text" id="cUrl" placeholder="https://xxxx.supabase.co" value="${esc((CLOUD || {}).url || '')}">
@@ -3773,6 +3877,7 @@ async function renderSettings() {
     if (!confirm('Disconnect Cloud Sync on this phone? (Nothing in the cloud is deleted.)')) return;
     CLOUD = null;
     await setMeta('cloud', null);
+    setCloudDown(false);
     renderSettings();
   };
   const cs = $('#cShare');

@@ -1,7 +1,6 @@
 # MatchDay — version record (source of truth for the live app)
 
-LIVE on vvpmatchingapp.netlify.app: **v0.14.5** (deployed by Bill 2026-12-11).
-Built, not yet deployed: v0.14.6.
+LIVE on vvpmatchingapp.netlify.app: **v0.14.6** (deployed by Bill 2026-12-21).
 Deploy = drag the contents of app/ (index.html, sw.js, manifest.webmanifest, icon-192.png,
 icon-512.png, qrcode.js, jsqr.js) onto Netlify. SQL migrations are NOT run by a deploy.
 Database: migrations v0.10, v0.12, v0.14 run; v0.15 write guards applied 2026-12-15
